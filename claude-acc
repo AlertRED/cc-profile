@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Several Claude Code accounts on one machine.
+# main is ~/.claude + ~/.claude.json, the source of truth. Any other account is ~/.claude-<name>:
+# its shared parts are symlinks into ~/.claude, its login (.credentials.json, .claude.json) is its own.
+#
+#   claude-acc [-options...]        run claude under main
+#   claude-acc main [args...]       run claude under main, any claude subcommand
+#   claude-acc <name> [args...]     run claude under ~/.claude-<name>
+#   claude-acc add <name>           create ~/.claude-<name>: shared links, plugins and MCP servers of main
+#   claude-acc sync                 bring every account up to date with main; problems are marked with !
+#   claude-acc list                 accounts and their login
+#   claude-acc rename <old> <new>   rename an account
+#   claude-acc swap [<a>] <b>       trade the logins of two accounts; <a> is main if omitted
+#   claude-acc help                 this text
+set -euo pipefail
+# Called from inside an account's session, main must still mean ~/.claude.
+unset CLAUDE_CONFIG_DIR
+HOME=${HOME%/}
+
+MAIN="$HOME/.claude"
+MAIN_JSON="$HOME/.claude.json"
+# Shared with main. Missing in ~/.claude => skipped until it appears (next sync).
+SHARED=(CLAUDE.md settings.json keybindings.json agents commands output-styles rules skills hooks
+        statusline.sh projects file-history history.jsonl plans todos)
+# The login, besides .claude.json: swap trades these. Org policy caches are signed for the login.
+LOGIN=(.credentials.json
+       policy-limits.json policy-limits.json.signature.json policy-limits.json.stamp.json
+       remote-settings.json remote-settings.json.signature.json remote-settings.json.synced-at)
+# Files holding absolute paths into the account's directory: rename rewrites them.
+PATH_FILES=(plugins/installed_plugins.json plugins/known_marketplaces.json 'jobs/*/state.json')
+
+die() { echo "claude-acc: $*" >&2; exit 1; }
+
+# --- accounts
+
+dir_of()  { if [[ $1 == main ]]; then echo "$MAIN"; else echo "$HOME/.claude-$1"; fi; }
+json_of() { if [[ $1 == main ]]; then echo "$MAIN_JSON"; else echo "$HOME/.claude-$1/.claude.json"; fi; }
+
+# An account is ~/.claude-<name> with .claude.json (add and claude create it): other tools' ~/.claude-* aren't.
+is_account() { [[ $1 != main && $1 != */* && ! -L $HOME/.claude-$1 && -f $HOME/.claude-$1/.claude.json ]]; }
+
+accounts() {
+    local d
+    for d in "$HOME"/.claude-*; do
+        d=${d#"$HOME"/.claude-}
+        is_account "$d" && printf '%s\n' "$d"
+    done
+    return 0
+}
+
+need_account() { is_account "$1" || die "no account '$1' (claude-acc list)"; }
+
+check_name() {
+    [[ $1 =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "bad name '$1' (a-z, 0-9, -, _)"
+    [[ $1 != main ]] || die "'main' is ~/.claude"
+    ! declare -F "cmd_$1" >/dev/null || die "'$1' is a command, not an account name"
+}
+
+login_of() { jq -r '.oauthAccount.emailAddress // "not logged in"' "$(json_of "$1")" 2>/dev/null || echo "not logged in"; }
+
+# A claude running under one of the dirs keeps rewriting its files: after rename it would recreate
+# the directory, after swap write the old login back. Sees only this user's processes in this PID
+# namespace and misses a claude started after the check. Child processes run the binary under its
+# version name (2.1.346).
+check_idle() {
+    local p v cfg home want
+    local -a env argv targets=()
+    for v in "$@"; do targets+=("$(realpath -m -- "$v")"); done
+    for p in /proc/[0-9]*; do
+        [[ -O $p ]] || continue                         # others can't write to our accounts
+        { read -r v <"$p/comm"; } 2>/dev/null || continue
+        [[ $v == claude || ( $v =~ ^[0-9.]+$ && $(readlink "$p/exe" 2>/dev/null) == */claude/versions/* ) ]] \
+            || continue
+        if ! { mapfile -d '' -t env <"$p/environ"; } 2>/dev/null; then
+            { read -r v <"$p/stat"; } 2>/dev/null || continue      # exited meanwhile
+            [[ ${v##*") "} == Z* ]] && continue                     # zombie: exited, not reaped yet
+            die "can't read the environment of claude pid ${p#/proc/}"
+        fi
+        cfg='' home=$HOME
+        for v in "${env[@]}"; do
+            case $v in
+                CLAUDE_CONFIG_DIR=*) cfg=${v#*=} ;;
+                HOME=*) home=${v#*=} ;;
+            esac
+        done
+        cfg=${cfg:-$home/.claude}                       # none: main, its daemon and background sessions
+        [[ $cfg == /* ]] || cfg=$(readlink "$p/cwd")/$cfg || continue
+        cfg=$(realpath -m -- "$cfg")
+        for want in "${targets[@]}"; do
+            [[ $cfg == "$want" ]] || continue
+            mapfile -d '' -t argv 2>/dev/null <"$p/cmdline" || true
+            v="${argv[*]}"
+            die "claude runs under $want: pid ${p#/proc/} (${v:0:60}) — stop it first"
+        done
+    done
+    return 0
+}
+
+# --- add, sync: every step reports its problems with "  !" and returns 1, the others still run
+
+link_shared() {
+    local dir=$1 item src dst bad=0
+    for item in "${SHARED[@]}"; do
+        src="$MAIN/$item" dst="$dir/$item"
+        if [[ ! -e $src ]]; then
+            if [[ -L $dst && ! -e $dst ]]; then echo "  ! $dst -> $(readlink "$dst"), which is gone" >&2; bad=1; fi
+            continue
+        fi
+        if [[ -L $dst ]]; then
+            [[ $(readlink "$dst") == "$src" ]] && continue
+            echo "  ! $dst -> $(readlink "$dst"), expected $src" >&2; bad=1
+        elif [[ -e $dst ]]; then
+            # Claude replaced the link with a real file (or it was there before): don't lose data.
+            echo "  ! $dst is not a link — merge it into $src and delete it, then run sync" >&2; bad=1
+        elif ln -s -- "$src" "$dst"; then
+            echo "  + $item"
+        else
+            bad=1
+        fi
+    done
+    return $bad
+}
+
+# claude gets </dev/null: reading stdin, it would eat the account list of sync's loop.
+install_plugins() {
+    local dir=$1 p mp repo mps ps bad=0
+    [[ -f $MAIN/plugins/installed_plugins.json ]] || return 0
+    if ! mps=$(jq -r 'keys[]' "$MAIN/plugins/known_marketplaces.json") \
+        || ! ps=$(jq -r '.plugins | keys[]' "$MAIN/plugins/installed_plugins.json"); then
+        echo "  ! can't read the plugins of main" >&2; return 1
+    fi
+    for mp in $mps; do
+        jq -e --arg m "$mp" 'has($m)' "$dir/plugins/known_marketplaces.json" >/dev/null 2>&1 && continue
+        repo=$(jq -r --arg m "$mp" '.[$m].source | .repo // .url // .path // empty' \
+            "$MAIN/plugins/known_marketplaces.json")
+        if [[ -z $repo ]]; then
+            echo "  ! marketplace $mp: unknown source" >&2; bad=1
+        elif CLAUDE_CONFIG_DIR=$dir claude plugin marketplace add "$repo" </dev/null >/dev/null; then
+            echo "  + marketplace $mp"
+        else
+            echo "  ! marketplace $mp: add failed" >&2; bad=1
+        fi
+    done
+    for p in $ps; do
+        jq -e --arg p "$p" '.plugins | has($p)' "$dir/plugins/installed_plugins.json" >/dev/null 2>&1 \
+            && continue
+        if CLAUDE_CONFIG_DIR=$dir claude plugin install "$p" </dev/null >/dev/null; then
+            echo "  + plugin $p"
+        else
+            echo "  ! plugin $p: install failed" >&2; bad=1
+        fi
+    done
+    return $bad
+}
+
+# MCP servers: copy from the main ~/.claude.json into the account's own (native place for user MCP).
+# Run sync after `claude mcp add` in main, while the account's claude is not running.
+copy_mcp() {
+    local f="$1/.claude.json"
+    [[ -f $MAIN_JSON ]] || { echo "  ! no $MAIN_JSON: MCP servers not copied" >&2; return 1; }
+    if ! (umask 077; jq --slurpfile m "$MAIN_JSON" '.mcpServers = ($m[0].mcpServers // {})' "$f" > "$f.tmp") \
+        || ! mv -- "$f.tmp" "$f"; then
+        rm -f -- "$f.tmp"; echo "  ! $f: MCP servers not copied" >&2; return 1
+    fi
+}
+
+sync_account() {
+    local bad=0
+    link_shared "$1" || bad=1
+    install_plugins "$1" || bad=1
+    copy_mcp "$1" || bad=1
+    return $bad
+}
+
+# --- rename: the directory moves, absolute paths inside it are rewritten
+
+path_files() {
+    local p f
+    for p in "${PATH_FILES[@]}"; do
+        for f in "$1"/$p; do [[ -f $f ]] && printf '%s\n' "$f"; done
+    done
+    return 0
+}
+
+# Before the move: write each such file of $from, with paths under $from changed to $to,
+# as <file>.new beside it (same mode). A failure here leaves the account as it was.
+prep_paths() {
+    local from=$1 to=$2 f
+    while read -r f; do
+        if ! (umask 077; jq --arg o "$from" --arg n "$to" \
+                'walk(if type == "string" and (. == $o or startswith($o + "/")) then $n + .[($o | length):] else . end)' \
+                "$f" > "$f.new") || ! chmod --reference="$f" -- "$f.new"; then
+            die "can't rewrite paths in $f"
+        fi
+    done < <(path_files "$from")
+}
+
+# After the move: put the prepared files in place.
+put_paths() {
+    local f
+    while read -r f; do
+        if [[ -f $f.new ]]; then mv -- "$f.new" "$f"; fi
+    done < <(path_files "$1")
+}
+
+drop_paths() {
+    local f
+    while read -r f; do rm -f -- "$f.new"; done < <(path_files "$1")
+}
+
+# --- swap: the login files trade places, everything else stays with the name
+
+# If only one of the two exists, it moves to the other place. Its own inverse.
+swap_files() {
+    if [[ -e $1 && -e $2 ]]; then mv -T --exchange -- "$1" "$2"
+    elif [[ -e $1 ]]; then mv -T -- "$1" "$2"
+    elif [[ -e $2 ]]; then mv -T -- "$2" "$1"
+    fi
+}
+
+# --- commands: cmd_<name> is `claude-acc <name>`; add a line for it to the header above
+
+cmd_help() {
+    [[ $# -eq 0 ]] || die "usage: claude-acc help"
+    sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"
+}
+
+cmd_add() {
+    [[ $# -eq 1 ]] || die "usage: claude-acc add <name>"
+    check_name "$1"
+    local dir rc=0
+    dir=$(dir_of "$1")
+    [[ ! -e $dir && ! -L $dir ]] || die "$dir already exists"
+    mkdir -m 700 -- "$dir"
+    (umask 077; echo '{}' > "$dir/.claude.json")     # makes it an account
+    echo "$dir"
+    sync_account "$dir" || rc=1
+    echo "Next: claude-acc $1, then /login"
+    return $rc
+}
+
+cmd_sync() {
+    [[ $# -eq 0 ]] || die "usage: claude-acc sync"
+    local n dir rc=0
+    while read -r n; do
+        dir=$(dir_of "$n")
+        echo "$dir"
+        sync_account "$dir" || rc=1
+    done < <(accounts)
+    return $rc
+}
+
+cmd_list() {
+    [[ $# -eq 0 ]] || die "usage: claude-acc list"
+    local n
+    { echo main; accounts; } | while read -r n; do printf '%s\t%s\n' "$n" "$(login_of "$n")"; done
+}
+
+cmd_rename() {
+    [[ $# -eq 2 ]] || die "usage: claude-acc rename <old> <new>"
+    [[ $1 != main ]] || die "main can't be renamed (swap trades logins with it)"
+    need_account "$1"; check_name "$2"
+    local src dst
+    src=$(dir_of "$1") dst=$(dir_of "$2")
+    [[ ! -e $dst && ! -L $dst ]] || die "$dst already exists"
+    check_idle "$src" "$dst"
+    # shellcheck disable=SC2064  # expand now: the locals are gone by exit
+    trap "drop_paths $(printf '%q' "$src")" EXIT
+    prep_paths "$src" "$dst"
+    trap '' INT TERM HUP                            # past this point, finish
+    mv -T --update=none-fail -- "$src" "$dst"       # fails if $dst appeared meanwhile
+    trap - EXIT
+    put_paths "$dst"
+    echo "$1 -> $2"
+}
+
+cmd_swap() {
+    [[ $# -eq 1 ]] && set -- main "$1"
+    [[ $# -eq 2 ]] || die "usage: claude-acc swap [<a>] <b>"
+    [[ $1 != "$2" ]] || die "nothing to swap: '$1' twice"
+    local n da db f i
+    local -a pairs=()
+    for n; do [[ $n == main ]] || need_account "$n"; done
+    da=$(dir_of "$1") db=$(dir_of "$2")
+    check_idle "$da" "$db"
+    # An account's MCP servers are main's: make them equal, then .claude.json can move whole.
+    for n; do [[ $n == main ]] || copy_mcp "$(dir_of "$n")" || die "nothing swapped"; done
+    for f in "${LOGIN[@]}"; do pairs+=("$da/$f" "$db/$f"); done
+    pairs+=("$(json_of "$1")" "$(json_of "$2")")
+    trap '' INT TERM HUP                            # several files: once started, finish or undo
+    for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+        swap_files "${pairs[i]}" "${pairs[i+1]}" && continue
+        for ((i -= 2; i >= 0; i -= 2)); do swap_files "${pairs[i]}" "${pairs[i+1]}"; done
+        die "nothing swapped"
+    done
+    echo "$1 <-> $2"
+}
+
+# --- dispatch
+
+c=${1:-}
+if [[ -n $c ]] && declare -F "cmd_$c" >/dev/null; then shift; "cmd_$c" "$@"; exit; fi
+case $c in
+    ""|-*) ;;                                       # claude's own options: main
+    main) shift ;;
+    *) need_account "$c"; shift; export CLAUDE_CONFIG_DIR="$HOME/.claude-$c" ;;
+esac
+exec claude "$@"
